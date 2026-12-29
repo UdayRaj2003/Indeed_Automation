@@ -34,6 +34,7 @@ RUN apt-get update && apt-get install -y \
     libxkbcommon0 \
     libxrandr2 \
     xdg-utils \
+    xvfb \
     tzdata \
     linux-headers-generic \
     gcc \
@@ -41,7 +42,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Set timezone
-ENV TZ=Europe/Moscow
+ENV TZ=Asia/Kolkata
 RUN cp /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
 # Set the working directory
@@ -57,8 +58,8 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 ENV PATH="/app/.venv/bin:$PATH"
 
-# Install Playwright browsers (Chromium)
-RUN playwright install chromium
+# Install browsers (Patchright Chromium for anti-bot evasion)
+RUN patchright install --with-deps chromium || playwright install chromium
 
 # Copy application code
 COPY config config
@@ -71,5 +72,5 @@ COPY .env* ./
 # Create necessary directories for data persistence
 RUN mkdir -p data/resumes data/output data/cover_letters browser_session logs
 
-# Run the application
-CMD ["python3", "main.py"]
+# Run the application with Xvfb virtual display to prevent Cloudflare headless detection
+CMD ["xvfb-run", "-a", "python3", "main.py"]

@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import Union
+from typing import Any, Union
 
 from playwright.sync_api import Page
 
@@ -29,29 +29,30 @@ class IndeedAuthenticator(BaseAuthenticator):
         super().set_parameters(email, password)
 
     @staticmethod
-    async def is_security_challenge(page: any) -> bool:
-        """Detect Indeed/Cloudflare human verification or CAPTCHA (never bypassed)."""
+    async def _find_security_challenge(page: any) -> tuple[str | None, Any]:
+        """Return (description, element_or_None) when an interactive human challenge is active."""
         try:
             raw_url = getattr(page, "url", None)
             if isinstance(raw_url, str):
                 current_url = raw_url.lower()
                 if "/challenge" in current_url or "captcha" in current_url or "__cf_chl" in current_url:
-                    return True
+                    return f"url={raw_url}", None
             mod = getattr(type(page), "__module__", "") or ""
             if not mod.startswith(("playwright", "patchright")):
-                return False
+                return None, None
             if callable(getattr(page, "title", None)):
                 title = await page.title()
                 if isinstance(title, str) and (
                     "just a moment" in title.lower() or "security check" in title.lower()
                 ):
-                    return True
+                    return f"title={title!r}", None
             for sel in ("[data-testid='captcha']", "#challenge-running"):
                 loc = page.locator(sel)
                 for i in range(await loc.count()):
-                    if await loc.nth(i).is_visible():
-                        return True
-            # Ignore SmartApply's passive invisible reCAPTCHA/hCaptcha footer widgets; flag interactive challenges.
+                    el = loc.nth(i)
+                    if await el.is_visible():
+                        return f"selector={sel}", el
+            # Ignore passive/invisible reCAPTCHA, hCaptcha, and Turnstile widgets; flag interactive challenges.
             for sel in ("iframe[src*='turnstile']", "iframe[src*='recaptcha']", "iframe[src*='hcaptcha']"):
                 loc = page.locator(sel)
                 for i in range(await loc.count()):
@@ -66,19 +67,35 @@ class IndeedAuthenticator(BaseAuthenticator):
                         "size=invisible" in src or ("/anchor" in src and box.get("height", 0) < 70)
                     ):
                         continue
-                    if "hcaptcha" in sel and "invisible" in src and box.get("height", 0) < 120:
+                    if "hcaptcha" in sel and ("invisible" in src or "size=invisible" in src) and box.get("height", 0) < 120:
                         continue
-                    return True
+                    if "turnstile" in sel and (
+                        "invisible" in src or "execute" in src or box.get("height", 0) < 45 or box.get("width", 0) < 100
+                    ):
+                        continue
+                    return f"iframe({sel}) box={box} src={src[:120]}", el
         except Exception:
             pass
-        return False
+        return None, None
+
+    @staticmethod
+    async def is_security_challenge(page: any) -> bool:
+        """Detect Indeed/Cloudflare human verification or CAPTCHA (never bypassed)."""
+        reason, _ = await IndeedAuthenticator._find_security_challenge(page)
+        return reason is not None
 
     async def wait_for_manual_challenge_if_present(self, max_wait_seconds: int = 180) -> bool:
         """Pause and poll while user solves CAPTCHA/Cloudflare manually."""
-        if not await self.is_security_challenge(self.page):
+        reason, el = await self._find_security_challenge(self.page)
+        if not reason:
             return True
+        if el is not None:
+            try:
+                await el.scroll_into_view_if_needed()
+            except Exception:
+                pass
         logger.warning(
-            "Indeed security verification / CAPTCHA detected — please complete it manually in the Chrome window."
+            f"Indeed security verification / CAPTCHA detected ({reason}) — please complete it manually in the Chrome window."
         )
         deadline = time.monotonic() + max_wait_seconds
         while time.monotonic() < deadline:

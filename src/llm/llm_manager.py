@@ -357,6 +357,14 @@ class AIAdapter:
         self.free_tier_request_queue = deque(maxlen=self.free_tier_rpm_limit)
         self._llm_proxy = llm_proxy
         self._llm_api_url = llm_api_url
+        if not api_key:
+            try:
+                from src.job_manager.indeed.linkedin_bridge import ai_runtime
+                api_key = ai_runtime.current_api_key()
+            except Exception:
+                pass
+            if not api_key:
+                api_key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY") or os.environ.get("llm_api_key")
         self.model = self._create_model(api_key, llm_proxy, llm_api_url)
 
     def rotate_api_key(self, new_key: str) -> None:

@@ -441,6 +441,11 @@ class BaseJobManager(ABC):
         if self.previous_apply_number >= self.success_applies_num:
             return
         try:
+            import dotenv
+
+            if not (dotenv.dotenv_values(".env") or {}).get("tg_token"):
+                logger.debug("Skipping Telegram report (tg_token not configured in .env)")
+                return
             logger.info("Sending a report about the work done in Telegram")
             bot = TelegramReportSender()
             await bot.send_telegram_report(

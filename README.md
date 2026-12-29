@@ -87,7 +87,12 @@
    ```env
    indeed_email="your_email@example.com"
    indeed_password="your_password"
+   # Optional overrides for standalone / Docker:
+   OPENROUTER_API_KEY="sk-or-v1-..."
+   LLM_MODEL="nvidia/nemotron-3.5-lightning:free"
+   DEFAULT_RESUME_PATH="data/resumes/default.pdf"
    ```
+   *(Note: When running alongside `Linkedin_Test`, credentials and keys are automatically synced from `../Linkedin_Test/config/secrets.py`.)*
 
 2. **Search Preferences**:
    Copy and customize `config/search_config.yaml`:
@@ -95,6 +100,11 @@
    cp config/search_config.example.yaml config/search_config.yaml
    ```
    Configure target positions, remote/hybrid preferences, experience levels, and locations.
+
+3. **Company-Named Resume Folders**:
+   Resumes tailored for jobs via RenderCV are automatically isolated under company-named folders:
+   - `<output_dir>/<company_name>_resume/` (e.g. `Tech_Tantra_resume/`)
+   - Avoids file overwrites and keeps each company's tailored PDF organized.
 
 ---
 
@@ -124,6 +134,31 @@
 - **Headless mode without UI controller**:
   ```bash
   .\run.bat --no-ui
+  ```
+
+### 🐳 Docker & Cloud Server (VPS) Hosting
+
+> [!IMPORTANT]
+> **Anti-Bot Bypass for Headless Hosting**: Indeed's Cloudflare Bot Management blocks raw headless Chrome (`HEADLESS_MODE=True` returns `Blocked - Indeed.com`).
+> For server hosting without a physical display, run in **headed mode inside Xvfb (X Virtual Framebuffer)**.
+
+- **Using Docker (Containerized)**:
+  The included [Dockerfile](Dockerfile) installs `xvfb` and `patchright` Chromium and runs `xvfb-run -a python3 main.py` automatically:
+  ```bash
+  # Build the container
+  docker build -t indeed-bot .
+
+  # Run with your .env configuration
+  docker run -d --name indeed-bot-runner --env-file .env -v $(pwd)/browser_session:/app/browser_session indeed-bot
+  ```
+
+- **Using Linux VPS / Cloud VM directly**:
+  ```bash
+  # Install xvfb
+  sudo apt-get update && sudo apt-get install -y xvfb
+
+  # Run inside virtual display
+  xvfb-run -a python main.py
   ```
 
 ### Windows Task Scheduler Setup

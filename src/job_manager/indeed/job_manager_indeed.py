@@ -470,10 +470,28 @@ class IndeedJobManager(BaseJobManager):
         try:
             # Prefer scraping JD & posted age from the desktop search list right pane
             # before opening any new browser tab.
+            matched_pane = False
             if is_real_search:
-                await self._focus_card_in_list_pane(vacancy, job, job_jk)
+                matched_pane = await self._focus_card_in_list_pane(vacancy, job, job_jk)
+            if (
+                matched_pane
+                and EASY_APPLY_ONLY_MODE
+                and not COLLECT_INFO_MODE
+                and await self._is_external_apply_page(self.page)
+            ):
+                logger.info(
+                    f"Skipping external apply job ('Apply on company site'): {job.job_title} at {job.company_name}"
+                )
+                await self._handle_apply_result(
+                    ("Skip", "External apply not allowed"),
+                    job,
+                    evaluation=evaluation,
+                    persist_skip=False,
+                )
+                return "Skip"
             job.job_description = await self._extract_job_description_from_page(self.page)
             job.company_description = await self._extract_company_description(self.page)
+            salary_text = await self._extract_salary_text_from_page(self.page) if is_real_search else ""
             if is_real_search and not posted_text:
                 posted_text = await self._extract_posted_text_from_page(self.page)
 
@@ -484,6 +502,8 @@ class IndeedJobManager(BaseJobManager):
                     return "Skip"
                 job.job_description = await self._extract_job_description_from_page(opened)
                 job.company_description = await self._extract_company_description(opened)
+                if not salary_text and is_real:
+                    salary_text = await self._extract_salary_text_from_page(opened)
                 if is_real and not posted_text:
                     posted_text = await self._extract_posted_text_from_page(opened)
 
@@ -491,7 +511,7 @@ class IndeedJobManager(BaseJobManager):
 
             if getattr(self, "_use_linkedin_parity", True):
                 eligible, elig_reason, elig_detail = check_jd_eligibility(
-                    job.job_description, job.company_description, posted_text
+                    job.job_description, job.company_description, posted_text, salary_text=salary_text
                 )
                 if not eligible:
                     logger.info(
@@ -607,6 +627,23 @@ class IndeedJobManager(BaseJobManager):
 
                 opened = await _open_job_page()
                 if opened is None:
+                    return "Skip"
+
+                if (
+                    EASY_APPLY_ONLY_MODE
+                    and not COLLECT_INFO_MODE
+                    and self._is_real_page(opened)
+                    and await self._is_external_apply_page(opened)
+                ):
+                    logger.info(
+                        f"Skipping external apply job ('Apply on company site'): {job.job_title} at {job.company_name}"
+                    )
+                    await self._handle_apply_result(
+                        ("Skip", "External apply not allowed"),
+                        job,
+                        evaluation=evaluation,
+                        persist_skip=False,
+                    )
                     return "Skip"
 
                 if (is_real or is_real_search) and (
@@ -803,6 +840,28 @@ class IndeedJobManager(BaseJobManager):
             await debug_capture(self.page, "extract_job_error")
             return None
 
+    async def _is_external_apply_page(self, page: Any) -> bool:
+        """True when the loaded job view shows 'Apply on company site' without an Indeed Apply button."""
+        if not self._is_real_page(page):
+            return False
+        try:
+            indeed_btn = await find_element_safely(
+                page,
+                "a[data-testid='viewjob-indeed-apply'], button[data-testid='viewjob-indeed-apply'], button#indeedApplyButton, .ia-IndeedApplyButton",
+                timeout=400,
+            )
+            if indeed_btn:
+                return False
+            ext_btn = await find_element_safely(
+                page,
+                "a[data-testid='viewjob-apply'], button[data-testid='viewjob-apply'], "
+                "a:has-text('Apply on company site'), button:has-text('Apply on company site')",
+                timeout=400,
+            )
+            return ext_btn is not None
+        except Exception:
+            return False
+
     async def _extract_job_description_from_page(self, page: Any) -> str:
         """Extract job description text from an Indeed job detail page"""
         selectors = [
@@ -877,6 +936,27 @@ class IndeedJobManager(BaseJobManager):
         except Exception:
             pass
         return posted_text, already_applied
+
+    async def _extract_salary_text_from_page(self, page: Any) -> str:
+        """Extract salary/pay text from Indeed job header/salary chips when displayed outside JD."""
+        if not self._is_real_page(page):
+            return ""
+        parts: list[str] = []
+        for sel in (
+            "#salaryInfoAndJobType",
+            "[data-testid='jobsearch-OtherJobDetailsContainer']",
+            "[data-testid='attribute_snippet_testid']",
+            ".salary-snippet-container",
+        ):
+            try:
+                el = await find_element_safely(page, sel, timeout=500)
+                if el:
+                    txt = await el.text_content()
+                    if isinstance(txt, str) and txt.strip():
+                        parts.append(txt.strip())
+            except Exception:
+                continue
+        return "\n".join(parts)
 
     async def _extract_posted_text_from_page(self, page: Any) -> str:
         for sel in ("[data-testid='myJobsStateDate']", "[data-testid='job-age']", ".jobsearch-HiringInsights-entry--text"):

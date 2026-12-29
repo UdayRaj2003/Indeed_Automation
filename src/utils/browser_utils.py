@@ -135,6 +135,11 @@ async def create_playwright_browser() -> tuple[Browser, BrowserContext, Page]:
                 getattr(app_config, "INDEED_PROFILE_DIR", INDEED_CHROME_PROFILE_DIR)
             )
             os.makedirs(profile_dir, exist_ok=True)
+            if HEADLESS_MODE:
+                logger.warning(
+                    "HEADLESS_MODE=True: Indeed Cloudflare bot detection blocks standard headless Chrome. "
+                    "For headless server hosting, set HEADLESS_MODE=False and run inside Xvfb (e.g. xvfb-run -a python main.py)."
+                )
             persistent_args = [
                 "--start-maximized",
                 "--no-first-run",
@@ -142,16 +147,21 @@ async def create_playwright_browser() -> tuple[Browser, BrowserContext, Page]:
                 "--disable-popup-blocking",
                 "--disable-blink-features=AutomationControlled",
             ]
+            if HEADLESS_MODE:
+                persistent_args.append("--window-size=1920,1080")
             launch_kwargs = {
                 "user_data_dir": profile_dir,
                 "headless": HEADLESS_MODE,
                 "args": persistent_args,
-                "no_viewport": True,
+                "no_viewport": not HEADLESS_MODE,
+                "viewport": {"width": 1920, "height": 1080} if HEADLESS_MODE else None,
                 "chromium_sandbox": True,
                 "locale": "en-IN",
                 "permissions": ["notifications"],
                 "extra_http_headers": {"Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"},
             }
+            if not HEADLESS_MODE:
+                launch_kwargs.pop("viewport", None)
             try:
                 context = await playwright.chromium.launch_persistent_context(
                     channel="chrome", **launch_kwargs

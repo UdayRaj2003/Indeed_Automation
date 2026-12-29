@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from src.dashboard.runtime import StopRequested, capture_page_screenshot, emit_e
 from src.job_manager.easy_applier import BaseEasyApplier, NoInfoException
 from src.job_manager.indeed.authenticator_indeed import IndeedAuthenticator
 from src.job_manager.indeed.linkedin_bridge import (
+    ai_runtime,
     answer_from_linkedin_data,
     load_linkedin_configs,
     upsert_saved_answers,
@@ -259,6 +261,22 @@ class IndeedEasyApplier(BaseEasyApplier):
 
     async def _find_apply_button(self, job: Job) -> Any:
         """Locate the Indeed apply button on the job detail page"""
+        if getattr(type(self.page), "__module__", "").startswith(("playwright", "patchright")):
+            ext_btn = await find_element_safely(
+                self.page,
+                "a[data-testid='viewjob-apply'], button[data-testid='viewjob-apply'], "
+                "a:has-text('Apply on company site'), button:has-text('Apply on company site')",
+                timeout=400,
+            )
+            indeed_quick = await find_element_safely(
+                self.page, INDEED_APPLY_BUTTON_SELECTOR, timeout=600
+            )
+            if indeed_quick:
+                return indeed_quick
+            if ext_btn:
+                logger.info(f"External 'Apply on company site' button detected for: {job.job_title}")
+                return None
+
         for selector in INDEED_APPLY_BUTTON_SELECTOR.split(", "):
             btn = await find_element_safely(self.page, selector.strip(), timeout=2000)
             if btn:
@@ -267,6 +285,21 @@ class IndeedEasyApplier(BaseEasyApplier):
 
         logger.warning("No apply button found on job page")
         return None
+
+    async def _dismiss_save_error_dialog(self) -> None:
+        """Dismiss SmartApply's transient save-error modal overlay if it blocks Next/Continue."""
+        try:
+            exit_btn = await find_element_safely(
+                self.page,
+                "button[data-testid='save-error-dialog-wrapper-exit-button']",
+                timeout=400,
+            )
+            if exit_btn:
+                await exit_btn.click()
+                logger.info("Dismissed SmartApply save-error dialog overlay")
+                await async_pause(0.3, 0.7)
+        except Exception:
+            pass
 
     async def _fill_application_form(self, job: Job) -> str:
         """Step through multi-page Indeed application form and fill fields"""
@@ -325,6 +358,7 @@ class IndeedEasyApplier(BaseEasyApplier):
                 self.page,
                 ["resume-selection-form", "profile-location-page", "relevant-experience-page"],
             )
+            await self._dismiss_save_error_dialog()
             await async_pause(0.3, 0.9)
             await next_btn.click()
             await async_pause(0.8, 1.8)
@@ -341,6 +375,7 @@ class IndeedEasyApplier(BaseEasyApplier):
                 if not fixed:
                     break
                 logger.info("Fixed textbox validation errors, retrying next button")
+                await self._dismiss_save_error_dialog()
                 next_btn = await self._find_visible_next_button()
                 if not next_btn:
                     break
@@ -936,11 +971,24 @@ class IndeedEasyApplier(BaseEasyApplier):
                 logger.debug(f"Resolved {question_type} via LinkedIn data for '{question_text}': '{bridge_ans}'")
                 return bridge_ans
 
+        if self.use_linkedin_bridge and not ai_runtime.is_ai_enabled():
+            if question_type in ("radio", "dropdown", "checkbox") and options:
+                logger.warning(f"AI disabled; using choice fallback for '{question_text}'")
+                return [] if question_type == "checkbox" else ""
+            raise NoInfoException(f"AI disabled (rate-limited) for question '{question_text}'")
+
         try:
             raw = ai_fn()
         except Exception as ai_err:
             if self.use_linkedin_bridge:
-                raise NoInfoException(f"AI unavailable for question '{question_text}': {ai_err}") from ai_err
+                if ai_runtime.is_key_failover_error(ai_err):
+                    ai_runtime.disable_ai(ai_err, source="Indeed Easy Apply")
+                    if question_type in ("radio", "dropdown", "checkbox") and options:
+                        logger.warning(f"AI rate-limited; using choice fallback for '{question_text}'")
+                        return [] if question_type == "checkbox" else ""
+                raise NoInfoException(
+                    f"AI unavailable for question '{question_text}': {str(ai_err)[:180]}"
+                ) from ai_err
             raise
 
         if raise_on_no_info and self._is_no_info_answer(raw):
@@ -1078,7 +1126,7 @@ class IndeedEasyApplier(BaseEasyApplier):
 
     @staticmethod
     def _strip_form_noise(text: str) -> str:
-        """Strip SmartApply UI helper/validation text from an extracted question label."""
+        """Strip SmartApply UI helper/validation/counter text from an extracted question label."""
         cleaned = re.sub(
             r"(?:Clear your answer\(s\)?|Choose an option to continue\.?|"
             r"Choose at least \d+ options? to continue\.?|"
@@ -1087,6 +1135,7 @@ class IndeedEasyApplier(BaseEasyApplier):
             text or "",
             flags=re.IGNORECASE,
         )
+        cleaned = re.sub(r"(?:\s*\d+\s*/\s*\d+)+\s*$", "", cleaned)
         return re.sub(r"\s+", " ", cleaned).strip()
 
     async def _find_and_handle_textbox_question(self, section: Any) -> bool:
@@ -1272,16 +1321,17 @@ class IndeedEasyApplier(BaseEasyApplier):
                 await radio.click()
 
             # Exact match first to avoid substring false positives (e.g. "male" in "female")
-            for radio, option in zip(radios, option_texts):
-                if answer.lower() == option.lower():
-                    await click_radio(radio)
-                    logger.debug(f"Selected radio '{option}'")
-                    return True
-            for radio, option in zip(radios, option_texts):
-                if answer.lower() in option.lower():
-                    await click_radio(radio)
-                    logger.debug(f"Selected radio '{option}'")
-                    return True
+            if answer:
+                for radio, option in zip(radios, option_texts):
+                    if answer.lower() == option.lower():
+                        await click_radio(radio)
+                        logger.debug(f"Selected radio '{option}'")
+                        return True
+                for radio, option in zip(radios, option_texts):
+                    if answer.lower() in option.lower():
+                        await click_radio(radio)
+                        logger.debug(f"Selected radio '{option}'")
+                        return True
             # Fallback: click first option
             await click_radio(radios[0])
         except NoInfoException:
@@ -1322,19 +1372,20 @@ class IndeedEasyApplier(BaseEasyApplier):
                 options=option_texts,
             )
             # Exact match first to avoid substring false positives
-            for opt_text in option_texts:
-                if answer.lower() == opt_text.lower():
-                    await dropdown.select_option(label=opt_text)
-                    if self.use_linkedin_bridge:
-                        self._step_filled_inputs = getattr(self, "_step_filled_inputs", [])
-                        self._step_filled_inputs.append((section, question_text, opt_text, "select"))
-                    logger.debug(f"Selected dropdown option '{opt_text}'")
-                    return True
-            for opt_text in option_texts:
-                if answer.lower() in opt_text.lower():
-                    await dropdown.select_option(label=opt_text)
-                    logger.debug(f"Selected dropdown option '{opt_text}'")
-                    return True
+            if answer:
+                for opt_text in option_texts:
+                    if answer.lower() == opt_text.lower():
+                        await dropdown.select_option(label=opt_text)
+                        if self.use_linkedin_bridge:
+                            self._step_filled_inputs = getattr(self, "_step_filled_inputs", [])
+                            self._step_filled_inputs.append((section, question_text, opt_text, "select"))
+                        logger.debug(f"Selected dropdown option '{opt_text}'")
+                        return True
+                for opt_text in option_texts:
+                    if answer.lower() in opt_text.lower():
+                        await dropdown.select_option(label=opt_text)
+                        logger.debug(f"Selected dropdown option '{opt_text}'")
+                        return True
             # Fallback: skip default/empty option and pick the first real one
             if len(option_texts) > 1:
                 await dropdown.select_option(label=option_texts[1])
@@ -1367,10 +1418,14 @@ class IndeedEasyApplier(BaseEasyApplier):
             if captcha or (
                 self.use_linkedin_bridge and await IndeedAuthenticator.is_security_challenge(self.page)
             ):
-                logger.warning("Captcha / security verification detected before submission — pausing for manual solve")
+                logger.warning("Captcha / security verification detected before submission — pausing up to 180s for manual solve")
+                deadline = time.monotonic() + 180
                 while True:
                     if should_stop():
                         raise StopRequested("Stop requested while waiting for pre-submit verification")
+                    if time.monotonic() >= deadline:
+                        logger.error("Pre-submit security verification timed out.")
+                        return False
                     has_captcha = await _visible_captcha(1000)
                     has_cf = (
                         self.use_linkedin_bridge

@@ -775,3 +775,124 @@ class TestSearchCustomizerAuthEasyApplierAndUI:
         ):
             ext_url = await jm._get_button_link(page)
         assert ext_url == "https://careers.ciklum.example/apply"
+
+    @pytest.mark.asyncio
+    async def test_dec10_fixes_turnstile_deterministic_answers_and_429_choice_fallback(self, tmp_path):
+        store = tmp_path / "saved.json"
+        # Deterministic answers handle Dec 10 failing questions without burning AI
+        assert (
+            answer_from_linkedin_data(
+                "Total Odoo experience0 / 15000 / 1500",
+                question_type="numeric",
+                saved_answers_file=store,
+            )
+            == "1"
+        )
+        assert (
+            answer_from_linkedin_data(
+                "Will you be able to reliably commute or relocate to Tiruchirappalli? *",
+                options=["Yes", "No"],
+                question_type="radio",
+                saved_answers_file=store,
+            )
+            == "Yes"
+        )
+        assert (
+            answer_from_linkedin_data(
+                "Which shift(s) are you available to work? *required",
+                options=["Night shift", "Day shift"],
+                question_type="radio",
+                saved_answers_file=store,
+            )
+            == "Day shift"
+        )
+        assert (
+            answer_from_linkedin_data(
+                "Do you have more than 2 years of work experience? If 'Yes,' please don't apply.",
+                options=["Yes", "No"],
+                question_type="radio",
+                saved_answers_file=store,
+            )
+            == "No"
+        )
+
+        # Radio/dropdown choice question survives AI 429 rate-limit using fallback instead of NoInfoException
+        applier = IndeedEasyApplier(
+            page=MagicMock(),
+            gpt_answerer=MagicMock(),
+            resume_anonymizer=MagicMock(deanonymize_text=lambda s: s),
+            resume_generator_manager=MagicMock(),
+            pause_checker=None,
+            answers_file=tmp_path / "answers.yaml",
+            resume_dir=tmp_path,
+            cover_letter_dir=tmp_path,
+            test_mode=False,
+            use_linkedin_bridge=True,
+            saved_answers_path=store,
+        )
+        res = await applier._resolve_question_answer(
+            "Unusual radio preference?",
+            "radio",
+            lambda: (_ for _ in ()).throw(RuntimeError("Error code: 429 - free-models-per-day")),
+            options=["Option A", "Option B"],
+        )
+        assert res == ""
+
+        # Invisible Turnstile widget on SmartApply is ignored; interactive Turnstile is flagged
+        class _Frame:
+            def __init__(self, box, src):
+                self._box = box
+                self._src = src
+
+            async def is_visible(self):
+                return True
+
+            async def bounding_box(self):
+                return self._box
+
+            async def get_attribute(self, name):
+                return self._src if name == "src" else None
+
+        class _Page:
+            __module__ = "playwright.async_api._generated"
+            url = "https://smartapply.indeed.com/beta/indeedapply/form/review"
+
+            def __init__(self, frames):
+                self._frames = frames
+
+            async def title(self):
+                return "Indeed Apply"
+
+            def locator(self, sel):
+                items = self._frames if "turnstile" in sel else []
+                loc = MagicMock()
+                loc.count = AsyncMock(return_value=len(items))
+                loc.nth = lambda idx: items[idx]
+                return loc
+
+        assert (
+            await IndeedAuthenticator.is_security_challenge(
+                _Page([_Frame({"width": 300, "height": 65}, "https://challenges.cloudflare.com/turnstile/v0/invisible")])
+            )
+            is False
+        )
+        assert (
+            await IndeedAuthenticator.is_security_challenge(
+                _Page([_Frame({"width": 300, "height": 65}, "https://challenges.cloudflare.com/turnstile/v0/api")])
+            )
+            is True
+        )
+
+    def test_min_salary_gate_50k_monthly_6_lpa_and_default_when_missing(self):
+        from src.job_manager.indeed.linkedin_bridge import is_within_min_salary
+
+        assert is_within_min_salary("₹25,000 - ₹30,000 a month")[0] is False
+        assert is_within_min_salary("3 - 5 LPA")[0] is False
+        assert is_within_min_salary("₹50,000 a month")[0] is True
+        assert is_within_min_salary("6 - 8 LPA")[0] is True
+        assert is_within_min_salary("Pay information not provided")[0] is True
+
+        ok, reason, _ = check_jd_eligibility("Python Developer", salary_text="₹25,000 a month", time_posted_text="Today")
+        assert ok is False and reason == "Salary below minimum"
+        ok_default, _, _ = check_jd_eligibility("Python Developer", time_posted_text="Today")
+        assert ok_default is True

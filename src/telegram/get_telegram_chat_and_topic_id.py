@@ -9,7 +9,7 @@ import dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-TELEGRAM_BOT_TOKEN = dotenv.dotenv_values(".env")["tg_token"]
+TELEGRAM_BOT_TOKEN = (dotenv.dotenv_values(".env") or {}).get("tg_token", "")
 
 
 async def get_chat_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

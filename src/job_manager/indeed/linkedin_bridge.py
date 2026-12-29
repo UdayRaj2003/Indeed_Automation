@@ -319,6 +319,8 @@ def normalize_question_label(label: str) -> str:
     if not label:
         return ""
     cleaned = re.sub(r"\s*\[.*?\]\s*$", "", str(label), flags=re.DOTALL)
+    # Strip SmartApply input character counters like "0 / 150" or "0 / 15000 / 1500"
+    cleaned = re.sub(r"(?:\s*\d+\s*/\s*\d+)+\s*$", "", cleaned)
     cleaned = cleaned.lower()
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned.strip(" :?-*")
@@ -545,7 +547,13 @@ def answer_from_linkedin_data(
     notice_days = int(q.get("notice_period", 0) or 0)
 
     raw_answer: str | None = None
-    if "sponsorship" in label or "visa" in label:
+    if any(k in label for k in ("don't apply", "do not apply", "please don't apply")):
+        raw_answer = "No"
+    elif "more than" in label and "year" in label and (
+        (m_yrs := re.search(r"more than\s*(\d+)\s*year", label)) and int(m_yrs.group(1)) >= 2
+    ):
+        raw_answer = "No"
+    elif "sponsorship" in label or "visa" in label:
         raw_answer = require_visa
     elif "phone country code" in label or ("country code" in label and "phone" in label):
         raw_answer = f"{country} (+91)" if country.lower() == "india" else "+91"
@@ -615,7 +623,26 @@ def answer_from_linkedin_data(
         k in label for k in ("start date", "joining date", "available date", "earliest start")
     ):
         raw_answer = (datetime.now() + timedelta(days=max(0, notice_days))).strftime("%Y-%m-%d")
-    elif any(k in label for k in ("years of experience", "how many years", "total experience")):
+    elif any(k in label for k in ("commute", "relocate", "relocation")):
+        raw_answer = "Yes"
+    elif any(k in label for k in ("located in", "currently located", "based in", "reside in")):
+        locs = [x.lower() for x in (city, state, country) if x]
+        raw_answer = "Yes" if any(loc in label for loc in locs) else "No"
+    elif "speak english" in label or "fluent in english" in label or "english proficiency" in label:
+        raw_answer = "Yes"
+    elif any(k in label for k in ("legally authorized", "authorized to work", "background check", "drug test", "join immediately")):
+        raw_answer = "Yes"
+    elif "shift" in label and options:
+        for pref in ("day", "morning", "flexible", "general", "rotational", "any"):
+            hit = _match_option(pref, options)
+            if hit:
+                return hit
+        return options[0]
+    elif any(k in label for k in ("years of experience", "how many years", "total experience")) or (
+        "experience" in label
+        and ("total " in label or "year" in label or question_type == "numeric")
+        and not options
+    ):
         raw_answer = yoe
 
     if not raw_answer:
@@ -904,10 +931,115 @@ def extract_years_of_experience(text: str) -> int:
     return max(valid, default=0)
 
 
+def is_within_min_salary(
+    text: str | None,
+    *,
+    min_monthly: float = 50000,
+    min_lpa: float = 6,
+    apply_when_not_mentioned: bool = True,
+) -> tuple[bool, str | None]:
+    """Check whether extracted INR pay figures meet min_monthly or min_lpa; apply default if missing."""
+    min_m = float(min_monthly or 0)
+    min_a = float(min_lpa or 0) * 100000.0
+    if min_m <= 0 and min_a <= 0:
+        return True, None
+    required_annual = max(min_m * 12.0, min_a)
+
+    raw = str(text or "")
+    if not raw.strip():
+        return apply_when_not_mentioned, (None if apply_when_not_mentioned else "Salary not mentioned")
+
+    _non_sal_prefix = ("bond", "deposit", "penalty", "fine", "fee", "fees", "tuition", "charge", "allowance", "reimbursement", "bonus")
+    _sal_context = ("salary", "ctc", "pay", "stipend", "package", "compensation")
+    _foreign_prefix = ("$", "usd", "€", "eur", "£", "gbp", "cad", "aud", "sgd", "aed")
+
+    def _skip_context(start: int, chunk: str) -> bool:
+        pre = raw[max(0, start - 30):start].lower()
+        chk = chunk.lower()
+        if any(f in pre[-6:] or f in chk[:6] for f in _foreign_prefix):
+            return True
+        if any(w in pre for w in _non_sal_prefix) and not any(s in pre for s in _sal_context):
+            return True
+        return False
+
+    def _num(val: str | None, scale_k: bool = False) -> float | None:
+        if not val:
+            return None
+        try:
+            n = float(val.replace(",", ""))
+        except ValueError:
+            return None
+        return n * 1000.0 if (scale_k and n < 1000.0) else n
+
+    annuals: list[float] = []
+    monthlies: list[float] = []
+
+    for pat in (
+        r"(?:(?:₹|rs\.?|inr)\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:(?:-|to|–|—)\s*(?:(?:₹|rs\.?|inr)\s*)?(\d+(?:,\d+)*(?:\.\d+)?))?\s*(?:lpa|l\.p\.a\.?|lakhs?|lacs?|l\s*/\s*(?:yr|year|annum|p\.?a\.?))\b",
+        r"(?:₹|rs\.?|inr)\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*l\b(?:\s*(?:-|to|–|—)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:,\d+)*(?:\.\d+)?)\s*l\b)?",
+    ):
+        for m in re.finditer(pat, raw, re.I):
+            if _skip_context(m.start(), m.group(0)):
+                continue
+            v1, v2 = _num(m.group(1)), _num(m.group(2))
+            hi = max(v for v in (v1, v2) if v is not None)
+            if hi > 0:
+                annuals.append(hi * 100000.0 if hi <= 200 else hi)
+
+    yr_pat = r"(?:(?:₹|rs\.?|inr)\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(k)?\s*(?:(?:-|to|–|—)\s*(?:(?:₹|rs\.?|inr)\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(k)?)?\s*(?:/\s*(?:yr|year|annum)|a\s+year|per\s+year|per\s+annum|p\.?a\.?|annually)\b"
+    for m in re.finditer(yr_pat, raw, re.I):
+        if _skip_context(m.start(), m.group(0)):
+            continue
+        has_k = bool(m.group(2) or m.group(4))
+        v1, v2 = _num(m.group(1), has_k), _num(m.group(3), has_k)
+        hi = max(v for v in (v1, v2) if v is not None)
+        if hi >= 10000:
+            annuals.append(hi)
+
+    mo_pat = r"(?:(?:₹|rs\.?|inr)\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(k)?\s*(?:(?:-|to|–|—)\s*(?:(?:₹|rs\.?|inr)\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(k)?)?\s*(?:/\s*(?:month|mo|mth)|a\s+month|per\s+month|p\.?m\.?|monthly)\b"
+    for m in re.finditer(mo_pat, raw, re.I):
+        if _skip_context(m.start(), m.group(0)):
+            continue
+        has_k = bool(m.group(2) or m.group(4))
+        v1, v2 = _num(m.group(1), has_k), _num(m.group(3), has_k)
+        hi = max(v for v in (v1, v2) if v is not None)
+        if hi >= 1000:
+            monthlies.append(hi)
+
+    kw_pat = r"(salary|ctc|stipend|compensation|package|remuneration|pay)\s*(?:(?::|-|–|\bis\b|\bof\b)\s*(?:up\s*to\s*|from\s*|around\s*)?(?:(?:₹|rs\.?|inr)\s*)?|(?:up\s*to\s*|from\s*|around\s*)?(?:₹|rs\.?|inr)\s*)(\d+(?:,\d+)*(?:\.\d+)?)\s*(k)?(?:\s*(?:-|to|–|—)\s*(?:(?:₹|rs\.?|inr)\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(k)?)?(?!\s*(?:%|days?|hours?|hrs?|years?|yrs?|months?|mos?|weeks?|wks?))"
+    for m in re.finditer(kw_pat, raw, re.I):
+        if "401k" in m.group(0).lower() or _skip_context(m.start(), m.group(0)):
+            continue
+        has_k = bool(m.group(3) or m.group(5))
+        v1, v2 = _num(m.group(2), has_k), _num(m.group(4), has_k)
+        hi = max(v for v in (v1, v2) if v is not None)
+        kw = m.group(1).lower()
+        if kw == "stipend" and 1000 <= hi < 200000:
+            monthlies.append(hi)
+        elif 2000 <= hi < 100000:
+            monthlies.append(hi)
+        elif hi >= 100000:
+            annuals.append(hi)
+
+    if not annuals and not monthlies:
+        return apply_when_not_mentioned, (None if apply_when_not_mentioned else "Salary not mentioned")
+
+    best_annual = max([*annuals, *(m * 12.0 for m in monthlies)])
+    if best_annual >= required_annual:
+        return True, None
+
+    if monthlies and (not annuals or max(monthlies) * 12.0 >= max(annuals)):
+        best_mo = max(monthlies)
+        return False, f"Salary ₹{int(best_mo):,}/month below minimum ₹{int(min_m):,}/month ({min_lpa:g} LPA)"
+    best_lpa = max(annuals) / 100000.0
+    return False, f"Salary {best_lpa:.2g} LPA below minimum {min_lpa:g} LPA (₹{int(min_m):,}/month)"
+
+
 def check_jd_eligibility(
     job_description: str,
     company_description: str = "",
     time_posted_text: str | None = None,
+    salary_text: str = "",
 ) -> tuple[bool, str | None, str | None]:
     """Run all deterministic Linkedin_Test eligibility gates before AI scoring."""
     cfgs = load_linkedin_configs()
@@ -961,6 +1093,20 @@ def check_jd_eligibility(
             "Required experience is high",
             f"Experience required {exp_req} > Current Experience {current_exp + bonus}",
         )
+
+    # 6. Minimum salary gate (50,000/month & 6 LPA; apply default if pay not mentioned)
+    min_mo = float(search_cfg.get("min_salary_monthly", 50000) or 0)
+    min_lpa = float(search_cfg.get("min_salary_lpa", 6) or 0)
+    apply_missing = bool(search_cfg.get("apply_when_salary_not_mentioned", True))
+    combined_sal = "\n".join(p for p in (salary_text, job_description) if p)
+    sal_ok, sal_reason = is_within_min_salary(
+        combined_sal,
+        min_monthly=min_mo,
+        min_lpa=min_lpa,
+        apply_when_not_mentioned=apply_missing,
+    )
+    if not sal_ok:
+        return False, "Salary below minimum", sal_reason or "Salary below minimum"
 
     return True, None, None
 
